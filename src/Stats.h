@@ -35,6 +35,11 @@ inline Stats gStats;
 // I2S kimenet, ami közben szintet és spektrumadatot gyűjt.
 class TapOutput : public AudioOutputI2S {
  public:
+  uint32_t samples = 0;  // csak a dekóder taszk írja és olvassa
+
+  static uint32_t underruns();  // hányszor fogyott ki a DMA szóló hang közben
+  bool begin() override;
+  bool stop() override;
   bool SetRate(int hz) override {
     gStats.sampleRate = hz;
     return AudioOutputI2S::SetRate(hz);
@@ -51,6 +56,11 @@ class TapOutput : public AudioOutputI2S {
     gStats.win[p % kWinSize] = (int16_t)(((int32_t)s[0] + s[1]) / 2);
     gStats.winPos.store(p + 1, std::memory_order_relaxed);
     gStats.lastPcmMs.store(millis(), std::memory_order_relaxed);
-    return AudioOutputI2S::ConsumeSample(s);
+    if (!AudioOutputI2S::ConsumeSample(s)) return false;
+    if (samples++ % 1152 == 0) heard();
+    return true;
   }
+
+ private:
+  static void heard();
 };

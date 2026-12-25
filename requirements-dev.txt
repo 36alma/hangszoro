@@ -1,0 +1,4 @@
+# A tesztekhez: pip install -r requirements-dev.txt
+-r requirements.txt
+pioarduino==6.2.2
+pytest==9.2.0

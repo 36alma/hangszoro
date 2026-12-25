@@ -20,9 +20,10 @@
     "token": "IDEJONNATOKEN"
   },
   "i2s": {
-    "bck": 17,
-    "lrck": 16,
-    "din": 15
+    "bck": 15,
+    "lrck": 17,
+    "din": 16,
+    "lsbJustified": true
   },
   "oled": {
     "sda": 8,

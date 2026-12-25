@@ -1,40 +1,24 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <LittleFS.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
 
 #include <atomic>
 
 #include "AudioGeneratorMP3.h"
+#include "Device.h"
 #include "Display.h"
 #include "Log.h"
 #include "Stats.h"
 #include "StreamSource.h"
-#include "config_defaults.h"
 
 // Lánc: WebSocket (ws://<szerver>:8766/api/mixer/stream, Bearer token)
 //       -> "CSGP" csomagok -> puffer -> MP3 dekóder -> PCM -> I2S -> PCM5102
 //
 // Belépés: a szerver a tokent ÉS a forrás IP-t ellenőrzi (az Eszközök fülön felvett IP).
 // Interneten át (NAT mögül) a szerver a router PUBLIKUS IP-jét látja, azt kell felvenni.
-
-struct Config {
-  String wifiSsid = CFG_WIFI_SSID;
-  String wifiPassword = CFG_WIFI_PASSWORD;
-  String deviceName = CFG_DEVICE_NAME;
-  String hostname = CFG_DEVICE_HOSTNAME;
-  String ip = CFG_NET_IP;  // üres => DHCP
-  String mask = CFG_NET_MASK;
-  String gateway = CFG_NET_GATEWAY;
-  String dns = CFG_NET_DNS;
-  String host = CFG_ENDPOINT_HOST;  // IP vagy hosztnév (internetes cím is lehet)
-  uint16_t port = CFG_ENDPOINT_PORT;
-  String path = CFG_ENDPOINT_PATH;
-  String token = CFG_ENDPOINT_TOKEN;
-  int bck = CFG_I2S_BCK, lrck = CFG_I2S_LRCK, din = CFG_I2S_DIN;
-  int oledSda = CFG_OLED_SDA, oledScl = CFG_OLED_SCL;
-};
+//
+// A Wi-Fi, a beállítás, a mérések küldése és a frissítés a Device.cpp dolga, külön taszkban.
 
 constexpr size_t kRingBytes = 32 * 1024;
 constexpr size_t kPrebufferBytes = 6 * 1024;  // ennyi adat kell a (újra)induláshoz
@@ -43,13 +27,19 @@ constexpr uint32_t kRxTimeoutMs = 5000;       // a mixer csend alatt is küld; h
 constexpr uint32_t kIdleDrainMs = 1500;       // ennyi adatmentes idő után a prebuffer alatti maradékot ürítjük
 constexpr uint8_t kStatusIdle = 0;            // MixerStatus.IDLE a csomagfejlécben
 constexpr float kGain = 0.5f;
+constexpr uint32_t kReconnectMs = 2000;
+constexpr uint32_t kRejectedMs = 30000;       // elutasítás után ritkábban próbálkozunk
+constexpr int kNeedMoreData = 0x0001;         // MAD_ERROR_BUFLEN: a normál utántöltés jele, nem hiba
+constexpr uint32_t kFrameSamples = 1152;
 
-Config cfg;
 WebSocketsClient ws;
 StreamSource* ring = nullptr;
 AudioGeneratorMP3* mp3 = nullptr;
 TapOutput* out = nullptr;
 String authHeader;
+String serverHost;
+uint16_t serverPort = 0;
+uint32_t serverSeen = 0;
 // WebSocket task (0-s mag) tulajdona:
 uint32_t lastRxMs = 0;
 uint32_t wsFailures = 0;
@@ -65,74 +55,6 @@ void requestFlush() { flushReq = true; }
 void wsTask(void*);
 void decoderTask(void*);
 
-void loadConfig() {
-  if (!LittleFS.begin(false)) {
-    LOGLN("[fs] LittleFS mount failed, defaults in use");
-    return;
-  }
-  File f = LittleFS.open("/config.json", "r");
-  if (!f) {
-    LOGLN("[cfg] /config.json not found, defaults in use");
-    return;
-  }
-  JsonDocument d;
-  DeserializationError err = deserializeJson(d, f);
-  f.close();
-  if (err) {
-    LOGF("[cfg] config.json: %s\n", err.c_str());
-    return;
-  }
-  auto str = [&](JsonVariantConst v, String& dst) {
-    if (v.is<const char*>()) dst = v.as<const char*>();
-  };
-  str(d["device"]["name"], cfg.deviceName);
-  str(d["device"]["hostname"], cfg.hostname);
-  str(d["wifi"]["ssid"], cfg.wifiSsid);
-  str(d["wifi"]["password"], cfg.wifiPassword);
-  str(d["net"]["ip"], cfg.ip);
-  str(d["net"]["mask"], cfg.mask);
-  str(d["net"]["gateway"], cfg.gateway);
-  str(d["net"]["dns"], cfg.dns);
-  str(d["endpoint"]["host"], cfg.host);
-  str(d["endpoint"]["path"], cfg.path);
-  str(d["endpoint"]["token"], cfg.token);
-  if (d["endpoint"]["port"].is<int>()) cfg.port = d["endpoint"]["port"].as<int>();
-  if (d["i2s"]["bck"].is<int>()) cfg.bck = d["i2s"]["bck"].as<int>();
-  if (d["i2s"]["lrck"].is<int>()) cfg.lrck = d["i2s"]["lrck"].as<int>();
-  if (d["i2s"]["din"].is<int>()) cfg.din = d["i2s"]["din"].as<int>();
-  if (d["oled"]["sda"].is<int>()) cfg.oledSda = d["oled"]["sda"].as<int>();
-  if (d["oled"]["scl"].is<int>()) cfg.oledScl = d["oled"]["scl"].as<int>();
-  LOGLN("[cfg] loaded");
-}
-
-bool connectWifi(uint32_t timeoutMs) {
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(cfg.hostname.c_str());
-  WiFi.setAutoReconnect(true);
-  if (cfg.ip.length() > 0) {  // fix IP; üresen DHCP
-    IPAddress ip, mask, gw, dns;
-    if (ip.fromString(cfg.ip) && mask.fromString(cfg.mask) && gw.fromString(cfg.gateway) &&
-        dns.fromString(cfg.dns)) {
-      WiFi.config(ip, gw, mask, dns);
-    } else {
-      LOGLN("[net] invalid static IP settings, using DHCP");
-    }
-  }
-  WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPassword.c_str());
-  LOGF("[net] connecting to '%s'...\n", cfg.wifiSsid.c_str());
-  uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED) {
-    if (millis() - start > timeoutMs) {
-      LOGLN("[net] connect timeout");
-      return false;
-    }
-    delay(200);
-  }
-  LOGF("[net] connected, ip=%s gw=%s\n", WiFi.localIP().toString().c_str(),
-       WiFi.gatewayIP().toString().c_str());
-  return true;
-}
-
 void stopDecoder() {
   if (mp3 && mp3->isRunning()) mp3->stop();
   streaming = false;
@@ -143,6 +65,7 @@ void onBinary(const uint8_t* d, size_t len) {
   size_t declared = len >= kHeaderBytes ? (((size_t)d[13] << 8) | d[14]) : 0;
   if (len < kHeaderBytes || memcmp(d, "CSGP", 4) != 0 || len - kHeaderBytes != declared) {
     gStats.malformed++;
+    device::stream().malformed();
     return;
   }
   uint32_t seq = ((uint32_t)d[4] << 24) | ((uint32_t)d[5] << 16) | ((uint32_t)d[6] << 8) | d[7];
@@ -153,6 +76,8 @@ void onBinary(const uint8_t* d, size_t len) {
     haveSeq = true;
     lastSeq = seq;
   }
+  device::stream().packet(device::now(), seq, len, device::fillMs(), device::rssi());
+  device::play().seq(seq);
   gStats.mixStatus = d[12];
   static uint8_t lastStatus = 0xFF;
   if (d[12] != lastStatus) {
@@ -175,7 +100,8 @@ void onBinary(const uint8_t* d, size_t len) {
   size_t w = ring->write(d + kHeaderBytes, declared);
   if (w > 0) lastDataMs = millis();
   if (w < declared) {  // túlcsordulás: szinkronvesztés, újrakezdjük
-    gStats.dropped += declared - w;
+    gStats.dropped++;
+    device::event("overflow", "a puffer megtelt");
     LOGLN("[ws] buffer overflow, flushing");
     requestFlush();
   }
@@ -188,6 +114,8 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
       wsFailures = 0;
       gStats.wsFailures = 0;
       gStats.wsConnected = true;
+      device::stream().connected(device::now());
+      ws.setReconnectInterval(kReconnectMs);
       haveSeq = false;
       lastRxMs = millis();
       requestFlush();
@@ -204,6 +132,8 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
         memcpy(reason, payload, n);
         reason[n] = '\0';
       }
+      device::stream().disconnected(device::now(), reason);
+      ws.setReconnectInterval(device::rejected() ? kRejectedMs : kReconnectMs);
       LOGF("[ws] disconnected (attempt %u) %s\n", (unsigned)wsFailures, reason);
       if (strstr(reason, "403"))
         LOGLN("[ws] rejected: bad/expired token, or this device's public IP is not the registered one");
@@ -215,6 +145,7 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
       JsonDocument si;
       if (!deserializeJson(si, (const char*)payload) && si["bitrate_kbps"].is<uint32_t>())
         gStats.bitrateKbps = si["bitrate_kbps"].as<uint32_t>();
+      if (si["session"].is<const char*>()) device::stream().session(si["session"].as<const char*>());
       LOGF("[ws] %s\n", (const char*)payload);
       break;
     }
@@ -229,14 +160,15 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
 }
 
 void startWs() {
-  if (cfg.token.length() > 0) {
-    authHeader = "Authorization: Bearer " + cfg.token;
+  const Settings& cfg = device::settings();
+  if (!cfg.token.empty()) {
+    authHeader = String("Authorization: Bearer ") + cfg.token.c_str();
     ws.setExtraHeaders(authHeader.c_str());
   }
   ws.onEvent(onWsEvent);
-  ws.setReconnectInterval(2000);
-  ws.begin(cfg.host.c_str(), cfg.port, cfg.path.c_str());
-  LOGF("[ws] connecting to %s:%u%s\n", cfg.host.c_str(), cfg.port, cfg.path.c_str());
+  ws.setReconnectInterval(kReconnectMs);
+  ws.begin(serverHost.c_str(), serverPort, cfg.path.c_str());
+  LOGF("[ws] connecting to %s:%u%s\n", serverHost.c_str(), serverPort, cfg.path.c_str());
 }
 
 void setup() {
@@ -244,29 +176,50 @@ void setup() {
   delay(300);
   LOGLN("[boot] hangszoro");
 
-  loadConfig();
+  device::begin();
+  const Settings& cfg = device::settings();
 
   ring = new StreamSource(kRingBytes);
   if (!ring->ok()) {
     LOGLN("[mem] ring buffer alloc failed");
+    device::event("error", "nincs memória a hangpuffernek");
+    device::start();  // hang nélkül is jelentsen, és frissíthető maradjon
     return;
   }
   out = new TapOutput();
-  out->SetPinout(cfg.bck, cfg.lrck, cfg.din);
+  int bck = cfg.bck, lrck = cfg.lrck, din = cfg.din;
+#if CONFIG_IDF_TARGET_ESP32C3
+  // A többi tű itt a flash és az USB vonala: egy S3-ra írt config.json az első hangnál összeomlást okozna.
+  auto usable = [](int pin) { return (pin >= 0 && pin <= 10) || pin == 20 || pin == 21; };
+  if (!usable(bck) || !usable(lrck) || !usable(din)) {
+    device::event("error", "hibás i2s tűk, az alapértékek élnek");
+    const Settings fallback = Settings::defaults();
+    bck = fallback.bck, lrck = fallback.lrck, din = fallback.din;
+  }
+#endif
+  out->SetPinout(bck, lrck, din);
+  out->SetLsbJustified(cfg.lsb != 0);  // left-justified: nincs 1 bites eltolás a LRCK élhez képest (Philips I2S helyett)
   out->SetGain(kGain);
   mp3 = new AudioGeneratorMP3();
+  mp3->RegisterStatusCB([](void*, int code, const char*) {
+    if (code != kNeedMoreData) device::play().decodeError();
+  }, nullptr);
   gStats.ringCap = kRingBytes;
-  displayBegin(cfg.oledSda, cfg.oledScl, cfg.deviceName, cfg.ip);
+  displayBegin(cfg.sda, cfg.scl, cfg.name.c_str(), cfg.ip.c_str());
 
-  connectWifi(20000);  // ha elbukik, a wsTask várja meg az újracsatlakozást
-  startWs();
+  device::start();  // Wi-Fi és mérések; a WebSocket a wsTaskban indul, amint van hálózat
 
   // Dekóder: 1-es mag, magasabb prioritás, hogy a hálózat ne akassza meg az I2S-t.
   // WebSocket + WiFi állapot: 0-s mag (a WiFi stack is ott fut).
-  if (xTaskCreatePinnedToCore(decoderTask, "decoder", 10240, nullptr, 3, nullptr, 1) != pdPASS ||
-      xTaskCreatePinnedToCore(wsTask, "ws", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
+  // Az egymagos C3-on nincs 1-es mag: ott az xTaskCreateUniversal mag nélkül indít, és a prioritás dönt.
+  TaskHandle_t decoder = nullptr, socket = nullptr;
+  if (xTaskCreateUniversal(decoderTask, "decoder", 10240, nullptr, 3, &decoder, 1) != pdPASS ||
+      xTaskCreatePinnedToCore(wsTask, "ws", 8192, nullptr, 2, &socket, 0) != pdPASS) {
     LOGLN("[boot] task start failed");
+    device::event("error", "nem indult el egy taszk");
   }
+  if (decoder) device::watch(decoder);
+  if (socket) device::watch(socket);
 }
 
 // WebSocket task: hálózat, csomagok -> StreamBuffer.
@@ -278,14 +231,18 @@ void wsTask(void*) {
       static uint32_t lastLog = 0;
       if (millis() - lastLog > 5000) {
         lastLog = millis();
-        LOGF("[net] no WiFi (status=%d), check ssid/password in config.json (2.4 GHz only)\n",
-             (int)WiFi.status());
+        LOGF("[net] no WiFi (status=%d), check the 'wifi' settings (2.4 GHz only)\n", (int)WiFi.status());
       }
       requestFlush();
       vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
 
+    // Első indulás, vagy a szerver máshol van, mint eddig.
+    if (device::serverChanged(serverSeen, serverHost, serverPort)) {
+      if (ws.isConnected()) ws.disconnect();
+      startWs();
+    }
     ws.loop();
 
     // Néma kapcsolat: újracsatlakozás.
@@ -305,19 +262,37 @@ void decoderTask(void*) {
 
     if (flushReq) {
       stopDecoder();
+      device::play().stopped(device::now(), device::rssi());
       ring->clear();
       flushReq = false;
       continue;
     }
 
     if (streaming) {
-      if (!mp3->isRunning() || !mp3->loop()) {  // elfogyott az adat: újra előpufferelünk
+      uint32_t samples = out->samples;
+      int64_t started = esp_timer_get_time();
+      bool running = mp3->isRunning() && mp3->loop();
+      samples = out->samples - samples;
+      // egy keretre jutó idő; a loop() egyszerre többet is dekódolhat
+      if (samples)
+        device::play().decoded((esp_timer_get_time() - started) * kFrameSamples / max(samples, kFrameSamples));
+      device::play().level(device::fillMs());
+      if (running) {
+        vTaskDelay(1);  // a DMA 65 ms-ot tárol: ennyi pihenő belefér, és így mérhető a mag terheltsége
+      } else {          // elfogyott az adat: újra előpufferelünk
         LOGLN("[mp3] underrun, rebuffering");
+        device::play().starved(device::now());
         stopDecoder();
       }
     } else if (ring->available() >= kPrebufferBytes) {
       streaming = mp3->begin(ring, out);
-      if (!streaming) LOGLN("[mp3] begin failed");
+      if (streaming) {
+        device::play().started(device::now(), device::rssi());
+      } else {
+        LOGLN("[mp3] begin failed");
+        device::event("error", "a dekóder nem indult el");
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
     } else {
       // A stream elhallgatott, de a puffer a prebuffer alatt ragadt (~18%): nem indul el,
       // nem is ürül magától. Elavult maradék, eldobjuk, hogy újracsatlakozáskor tiszta legyen.

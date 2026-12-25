@@ -8,3 +8,6 @@
 config.json
 default-config.json
 docs/pcm5102.md
+local/
+.pytest_cache/
+__pycache__/
